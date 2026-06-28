@@ -1,0 +1,88 @@
+# ─────────────────────────────────────────────────────────────────
+# Hermes Agent — Option 1: running the agent itself IN Docker
+# (https://hermes-agent.nousresearch.com/docs/user-guide/docker)
+#
+# This is NOT "Docker as terminal backend" (Option 2) — that's a
+# separate config block under terminal.backend: docker and is not
+# used here.
+#
+# Extras added on top of the docs' basic example so this Hermes
+# container can see, manage, and back up OTHER containers on the
+# same Ubuntu VPS (e.g. n8n, an IBKR/broker gateway, etc.):
+#   1. Docker socket mount  -> control sibling containers
+#   2. Shared network       -> reach siblings by container name
+#   3. Backup volume access -> read other containers' volumes,
+#                              write archives to a host folder
+# ─────────────────────────────────────────────────────────────────
+
+services:
+  hermes:
+    image: nousresearch/hermes-agent:latest
+    container_name: hermes
+    restart: unless-stopped
+    command: gateway run            # Option 1: gateway runs IN this container
+
+    ports:
+      # Bound to 127.0.0.1 only — NOT exposed directly to the internet.
+      # Your host's nginx (already running) reverse-proxies these to your
+      # Cloudflare domain over HTTPS. Do not change these to "0.0.0.0:" or
+      # plain "8642:8642" / "9119:9119", or you bypass nginx + TLS entirely.
+      - "127.0.0.1:8642:8642"        # OpenAI-compatible gateway API
+      - "127.0.0.1:9119:9119"        # web dashboard / chat UI / Kanban board
+
+    volumes:
+      # --- Hermes' own persistent state (config, keys, sessions, memory) ---
+      - ~/.hermes:/opt/data
+
+      # --- Container management: lets Hermes' bundled docker-cli drive the
+      #     HOST Docker daemon (inspect/start/stop/restart/update n8n,
+      #     the IBKR gateway, or anything else) ---
+      - /var/run/docker.sock:/var/run/docker.sock
+
+      # --- Backup access: read-only view of every named volume on the host,
+      #     so Hermes can tar/copy n8n's or the gateway's data out ---
+      - /var/lib/docker/volumes:/host-docker-volumes:ro
+
+      # --- Where Hermes writes backup archives (persists on the host,
+      #     separate from /opt/data so it survives a `docker compose down -v`
+      #     of the data volume by mistake) ---
+      - /opt/hermes-backups:/opt/data/backups
+
+    environment:
+      - HERMES_DASHBOARD=1
+
+      # --- Dashboard auth: MANDATORY for any non-loopback exposure.
+      #     Since nginx will proxy this publicly behind your Cloudflare
+      #     domain, the dashboard's auth gate refuses to start unless one
+      #     of the three providers below is configured. Basic auth is the
+      #     simplest for a single-operator box; swap for OIDC if you want
+      #     SSO later. ---
+      - HERMES_DASHBOARD_BASIC_AUTH_USERNAME=${HERMES_DASHBOARD_USER}
+      - HERMES_DASHBOARD_BASIC_AUTH_PASSWORD=${HERMES_DASHBOARD_PASSWORD}
+      - HERMES_DASHBOARD_BASIC_AUTH_SECRET=${HERMES_DASHBOARD_SECRET}
+
+      # --- OpenAI-compatible API server: only needed if you want to call
+      #     Hermes from external tools/clients (Open WebUI, scripts, etc.)
+      #     over the public URL, not just the dashboard/chat UI. ---
+      - API_SERVER_ENABLED=true
+      - API_SERVER_HOST=0.0.0.0
+      - API_SERVER_KEY=${HERMES_API_SERVER_KEY}
+      - API_SERVER_CORS_ORIGINS=https://yourdomain.com
+
+      # Uncomment to forward model keys instead of using the .env file:
+      # - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      # - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN}
+
+    networks:
+      - shared-net                  # same network as n8n / ibkr-gateway / etc.
+
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+          cpus: "2.0"
+
+networks:
+  shared-net:
+    external: true                 # created once below, shared by all stacks
